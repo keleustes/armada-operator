@@ -13,7 +13,7 @@ metadata:
 
 ## Wraps
 
-`alemax update <subcommand>` — `context`, `handoff`, `locate`, `citrim`, `stale`, each
+`alemax update <subcommand>` — `context`, `handoff`, `preflight`, `locate`, `citrim`, `dependabot`, `stale`, each
 with `--json`. Run it from the project root as
 `uv run --directory plugins/alemax alemax update <subcommand> …`. It reads and reports; every
 mutation below is a `git` line this session runs deliberately.
@@ -38,10 +38,15 @@ meta *stopped* shipping (propagation adds, never deletes).
 
 ## Steps
 
-1. **Orient.** Run `context`, then `handoff`. `context` refusing means you are in the meta
-   clone — stop. A missing handoff is not a stop.
-2. **Locate**, and apply with the verb it names — cherry-pick a broadcast, merge a sync.
-   Never merge a broadcast: it takes meta's version wholesale and drops your edits. If it
+1. **Orient.** Run `context`, then `handoff`, then `preflight`. `context` refusing means you
+   are in the meta clone — stop. A missing handoff is not a stop. `preflight` says what to fix
+   before the pick: the Python floor (keep your Python, exclude the delivered paths first),
+   the delivery's new top-level paths with the setting that keeps each linter off them, and
+   the toolchain lines to relay. Ask before acting on them, and commit each change alone.
+2. **Locate**, and apply with the verb it names — cherry-pick a broadcast, merge a sync —
+   on a branch cut from `origin/main`, whatever branch the clone is on. When
+   `origin/main`'s `.meta-version` already equals the delivery tip's, it has landed (from
+   another machine, say): report that and stop. Never merge a broadcast: it takes meta's version wholesale and drops your edits. If it
    reports several refs, use the one the handoff names; two refs can have identical trees
    and different pins, so guessing applies a stale pin with no conflict to warn you.
 3. **Clear the bootstrap collision first** if `locate` reports one — `git add` and commit
@@ -51,17 +56,18 @@ meta *stopped* shipping (propagation adds, never deletes).
    config-file conflict, re-read the lines *after* the closing marker — git can move a
    shared trailing line outside the markers and silently reattach it to one side.
 5. **Finish per the handoff.** Re-lock if a manifest moved (`uv lock` · `go mod tidy` ·
-   `cargo generate-lockfile` in each crate folder; a Maven project has no lockfile), and give a
-   crate folder with no `cargo` entry, or a Maven folder with no `maven` entry, in
-   `.github/dependabot.yml` one (`directory:` that folder) — a delivery can remove an
-   ecosystem but never add yours. Then `reconcile-settings check`, then `citrim` and `stale` —
-   each prints the lines to run; run them and commit.
-   `stale` removes only what the handoff's § Superseded paths names. Then
-   `uv run --directory plugins/alemax alemax lint toolchain`: relay each `below` line and its
-   fix (spec `toolchain-versions`).
-   Raising a version is this project's call, but a v1 `.golangci.yml` fails the delivered CI
-   lint job until `golangci-lint migrate` runs, and a ruff target below the minimum fails
-   pre-commit on the delivered Python.
+   `cargo generate-lockfile` in each crate folder; a Maven project has no lockfile). Then
+   `dependabot`: add each entry and cooldown exclude it names to `.github/dependabot.yml` — a
+   delivery can remove an ecosystem but never add yours. Never an `ignore:` of a library. For ssh:// pins with no registry, uncomment the block and
+   name it on the uv entry only when `gh secret list --app dependabot` lists
+   `GH_PRIVATE_DEPS_TOKEN`; otherwise the secret is an operator step
+   (`bin/sync-secrets.py push GH_PRIVATE_DEPS_TOKEN --app both --apply`). Then
+   `reconcile-settings check`, then `citrim` and `stale` — each prints the lines to run; run
+   them and commit. A pre-commit hook `citrim` names for another stack is a note for the
+   operator: Claude Code protects that file.
+   `stale` removes only what the handoff's § Superseded paths names. Raising a version is
+   this project's call (spec `toolchain-versions`), but a v1 `.golangci.yml` fails the
+   delivered CI lint job until `golangci-lint migrate` runs.
 6. **Test, push, verify, clean up.** Your own checks, then push and confirm CI — on a
    billing-capped org a red run may never have executed, which is not a code failure.
    Delete the merged branch, remove the staged worktree (it lives in *your* repo), and
@@ -73,11 +79,17 @@ meta *stopped* shipping (propagation adds, never deletes).
 `agent-launcher`; the runner also appends these rules, so an older body still gets them).
 Then the steps above run as written, with these changes:
 - **Never ask.** Where a step would ask, stop instead.
-- **Below the Python floor, exclude first, bump last** (before step 2). The delivered Python
+- **Cut the delivery branch from `origin/main`** after `git fetch`, never from the branch the
+  clone is on. When `origin/main` already pins the delivery tip's `.meta-version`, end with
+  `… alemax update result nothing-to-apply already at <pin>`.
+- **Below the Python floor, exclude first, bump last** (before step 2; `preflight` names the
+  lines and any CI step that makes it a bump). The delivered Python
   runs under `uv run --script`, so only your linters meet the floor. If they already skip the
   delivered paths (`.agents/`, `plugins/`, `.claude/`, the delivered `bin/` files), change
   nothing. Otherwise exclude those paths in every tool that walks the tree (ruff
   `extend-exclude`, the pre-commit `exclude:`, mypy, pyright, pytest) and commit that alone.
+  A headless session can't write `.pre-commit-config.yaml`: when it needs the exclude, stop
+  as needs-operator naming the line.
   Raise `requires-python`, `.python-version` and the ruff target, then `uv lock`, only when
   your CI or Makefile runs a delivered script with its own python. A failing `uv lock` or
   check stops the run, naming the package. No `.python-version` is a note, not a stop.
@@ -88,8 +100,12 @@ Then the steps above run as written, with these changes:
 - **Never edit `.claude/settings*.json`.** Run `reconcile-settings.py apply --stage` and pass
   the `cp` line it prints as `--step "<line>"` to `update result`.
 - **A file you may not edit** (`.pre-commit-config.yaml`): keep git's clean merge, or take
-  the delivered copy with git when yours equals the delivery's base. A conflict in it stops
-  the run, naming the file; never resolve it with Edit.
+  the delivered copy with git when yours equals the delivery's base. When the only conflicts
+  are its `rev:` lines, the versions are yours: `git cherry-pick --abort`, then
+  `git cherry-pick -X ours <the same commit>`. Any other conflict in it stops the run, naming
+  the file. Claude Code protects it: Edit and a shell redirect are refused, so take a whole
+  copy with `git checkout <ref> -- <path>` or `git checkout --theirs <path>`, and stop as
+  needs-operator for a line it needs changed.
 - **Your linters flag a new top-level folder** the delivery added (`.agents/`, `plugins/`):
   exclude it in your linter config; never edit the delivered files.
 - **A clean delivery lands by PR**, never by a push to `main`: push the delivery branch to

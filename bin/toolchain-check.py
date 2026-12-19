@@ -34,6 +34,9 @@ Findings (warnings by default; `--strict` promotes every one to a refusal):
       syntax that ruff rejects under an older target
   T5  a Rust crate with no rust-toolchain.toml
   T6  a .golangci.yml in the v1 schema, which golangci-lint v2 refuses
+  T7  a pyproject.toml declaring requires-python with no tracked .python-version in its
+      folder or above: uv then picks the newest interpreter it finds, which a dependency
+      may have no wheel for (3.15 was seen). A note, never a reason to raise the version.
 
 MINIMUM is the one machine-readable copy of the spec's table; a claude-meta test fails
 when the two differ. Move both in the same change.
@@ -329,6 +332,29 @@ READERS = {
 }
 
 
+def unpinned_pythons(decls: list[Decl], files: list[str]) -> list[Decl]:
+    """T7: a requires-python with no `.python-version` beside it or above it.
+
+    The fix names the project's own lower bound, not the minimum: a project kept below
+    the floor on purpose pins the Python it already declares.
+    """
+    pins = {
+        str(PurePosixPath(f).parent) for f in files if PurePosixPath(f).name == ".python-version"
+    }
+    out = []
+    for d in decls:
+        if d.stack != "python" or d.what != "requires-python":
+            continue
+        folder = PurePosixPath(d.path).parent
+        if any(str(f) in pins for f in (folder, *folder.parents)):
+            continue
+        minor = ".".join(re.findall(r"\d+", d.value)[:2])
+        where = "" if str(folder) == "." else f" in {folder}/"
+        fix = f"write .python-version{where} with {minor}, so uv runs the Python you declare"
+        out.append(Decl("python", d.path, ".python-version", "absent", minor, False, "T7", fix))
+    return out
+
+
 def collect(repo: Path) -> list[Decl]:
     files = tracked_files(repo)
     decls: list[Decl] = []
@@ -338,6 +364,7 @@ def collect(repo: Path) -> list[Decl]:
             decls.extend(reader(repo, rel))
         elif name.endswith(".py"):
             decls.extend(read_script_header(repo, rel))
+    decls.extend(unpinned_pythons(decls, files))
     decls.extend(read_crates(repo, files))
     order = {"python": 0, "ruff": 1, "go": 2, "golangci": 3, "java": 4, "rust": 5}
     return sorted(decls, key=lambda d: (order[d.stack], d.path))

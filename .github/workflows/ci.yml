@@ -14,8 +14,8 @@ concurrency:
 # Enable when this repo pins a PRIVATE sibling — a git source in pyproject.toml/uv.lock
 # or go.mod: a runner has no ssh key and no token, so the sibling answers 404 "not
 # found" (never 403) and `uv sync` reads as "repository not found", not as auth.
-# Needs PRIVATE_DEPS_TOKEN (fine-grained PAT, Contents: read on the siblings) in BOTH
-# GitHub stores — Actions AND Dependabot — `bin/sync-secrets.py push PRIVATE_DEPS_TOKEN
+# Needs GH_PRIVATE_DEPS_TOKEN (fine-grained PAT, Contents: read on the siblings) in BOTH
+# GitHub stores — Actions AND Dependabot — `bin/sync-secrets.py push GH_PRIVATE_DEPS_TOKEN
 # --app both --apply`; a Dependabot-triggered run reads only the Dependabot store.
 # Uncomment the step into every job that resolves dependencies (lint, type-check, test),
 # right after `actions/checkout`, byte-identical, so the 3-way merge on the next
@@ -25,14 +25,14 @@ concurrency:
 #
 #      - name: private-deps-auth
 #        env:
-#          PRIVATE_DEPS_TOKEN: ${{ secrets.PRIVATE_DEPS_TOKEN }}
+#          GH_PRIVATE_DEPS_TOKEN: ${{ secrets.GH_PRIVATE_DEPS_TOKEN }}
 #          PRIVATE_DEPS_PROBE: https://github.com/<org>/<sibling>.git # one private sibling
 #        run: |
-#          if [[ -z "$PRIVATE_DEPS_TOKEN" ]]; then
-#            echo "::error::PRIVATE_DEPS_TOKEN is empty for this run (Dependabot runs read only the Dependabot store)"
+#          if [[ -z "$GH_PRIVATE_DEPS_TOKEN" ]]; then
+#            echo "::error::GH_PRIVATE_DEPS_TOKEN is empty for this run (Dependabot runs read only the Dependabot store)"
 #            exit 1
 #          fi
-#          base="https://x-access-token:${PRIVATE_DEPS_TOKEN}@github.com/"
+#          base="https://x-access-token:${GH_PRIVATE_DEPS_TOKEN}@github.com/"
 #          git config --global url."$base".insteadOf "https://github.com/"
 #          git config --global --add url."$base".insteadOf "ssh://git@github.com/"
 #          git config --global --add url."$base".insteadOf "git@github.com:"

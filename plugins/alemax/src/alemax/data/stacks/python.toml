@@ -1,0 +1,12 @@
+# Stack profile: python (change agent-repin-consumers, design D2). Data, not code: the
+# round, the briefs, both release skills and discovery read this file.
+name = "python"
+build_files = ["pyproject.toml"]
+version_source = "pyproject.toml:project.version"
+tag_form = "v{version}"
+pin_forms = ["uv-source", "pep508"]
+# {package} is the distribution name; the uv source and any git+…@ref move together first.
+update = "uv lock --upgrade-package {package} && uv sync"
+checks = ["pre-commit run --all-files", "uv run pytest"]
+floor = ["pyproject.toml:project.requires-python", ".python-version", "pyproject.toml:tool.ruff.target-version"]
+publish = ""

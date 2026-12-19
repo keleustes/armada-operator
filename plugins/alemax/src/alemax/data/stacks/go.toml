@@ -1,0 +1,12 @@
+# Stack profile: go (change agent-repin-consumers, design D2).
+name = "go"
+build_files = ["go.mod"]
+# A Go module has no version file: the tag is the version.
+version_source = "tag"
+# A nested module tags with its directory prefix; v2+ changes the module path itself.
+tag_form = "{subdir}v{version}"
+pin_forms = ["go-require", "go-replace"]
+update = "go get {package}@{tag} && go mod tidy"
+checks = ["go vet ./...", "go test ./..."]
+floor = ["go.mod:go", "go.mod:toolchain"]
+publish = ""

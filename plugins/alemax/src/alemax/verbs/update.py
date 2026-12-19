@@ -9,13 +9,18 @@ prints an autonomous run's final line and, for a question, adds it to the handof
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
+import subprocess
+import sys
+import tempfile
+import tomllib
 from datetime import UTC, datetime
 from fnmatch import fnmatch
 from pathlib import Path
 
-from .. import git
+from .. import git, pins
 from ..io import AMBIGUOUS, ERROR, FOUND, OK, emit
 from ..repo import foreign_ci_jobs, is_meta_repo, require_project, stacks, toplevel
 
@@ -181,40 +186,479 @@ def cmd_locate(a: argparse.Namespace) -> int:
     return OK if len(found) == 1 else (AMBIGUOUS if found else FOUND)
 
 
+# --- preflight ----------------------------------------------------------------------
+
+# Spec toolchain-versions and delivery-hardening D2/D3: before the pick, a project below
+# the Python floor keeps its own Python (exclude first, bump last), and the delivery's new
+# top-level folders are named with the setting that keeps each linter off them.
+FLOOR_CODES = ("T1", "T4")
+NOTE_CODES = ("T7",)
+CHECKER = "bin/toolchain-check.py"
+# A delivered script run by the project's own interpreter, not `uv run --script`: the one
+# case where the project's versions must rise (S2, aiml01's review of #385).
+OWN_PYTHON_RE = re.compile(r"(?<![\w-])python3?(?:\.\d+)?\s+(?:\./)?(bin/[\w.-]+\.py)")
+DELIVERED_PATHS = (".agents/", "plugins/", ".claude/", "the delivered bin/ files")
+
+
+def run_checker(root: Path, ref: str | None) -> list[dict] | None:
+    """The delivery's own `toolchain-check.py` when the ref carries one (it may know a
+    check the project's older copy lacks), else the project's. None when neither exists."""
+    with tempfile.TemporaryDirectory() as tmp:
+        script = root / CHECKER
+        if ref and (body := git.probe(root, "show", f"{ref}:{CHECKER}")) is not None:
+            script = Path(tmp) / "toolchain-check.py"
+            script.write_text(body + "\n", encoding="utf-8")
+        if not script.is_file():
+            return None
+        done = subprocess.run(
+            [sys.executable, str(script), "--repo", str(root), "--json"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    try:
+        return json.loads(done.stdout)["declarations"]
+    except ValueError, KeyError:
+        return None
+
+
+def base_ref(root: Path) -> str:
+    """What the delivery is compared with: origin/main, else main, else HEAD."""
+    for cand in ("origin/main", "main"):
+        if git.probe(root, "rev-parse", "--verify", "--quiet", cand):
+            return cand
+    return "HEAD"
+
+
+def top_level(root: Path, ref: str) -> dict[str, str]:
+    """Top-level names on `ref`, with `/` after a folder."""
+    out = {}
+    for line in git.lines(root, "ls-tree", ref):
+        meta, name = line.split("\t", 1)
+        out[name] = name + "/" if meta.split()[1] == "tree" else name
+    return out
+
+
+def exclude_settings(root: Path) -> list[str]:
+    """The linters this project configures that walk the tree, and the setting for each."""
+    out = []
+    py = root / "pyproject.toml"
+    ruff_in_pyproject = py.is_file() and "[tool.ruff" in py.read_text(encoding="utf-8")
+    if ruff_in_pyproject or (root / "ruff.toml").is_file() or (root / ".ruff.toml").is_file():
+        out.append("ruff: add them to `extend-exclude`")
+    if (root / PRE_COMMIT_CONFIG).is_file():
+        out.append(
+            "pre-commit: add them to the top-level `exclude:` — Claude Code protects the file,"
+            " so a headless session stops as needs-operator naming the line"
+        )
+    return out
+
+
+def own_python_steps(root: Path) -> list[str]:
+    """CI and Makefile lines that run a `bin/*.py` with the project's own python."""
+    files = sorted((root / ".github" / "workflows").glob("*.y*ml"))
+    files += [p for p in (root / "Makefile", root / "makefile") if p.is_file()]
+    out = []
+    for f in files:
+        for n, line in enumerate(f.read_text(encoding="utf-8").splitlines(), 1):
+            if "uv run" not in line and (m := OWN_PYTHON_RE.search(line)):
+                out.append(f"{f.relative_to(root)}:{n} runs {m[1]} with its own python")
+    return out
+
+
+def preflight_report(root: Path, ref: str | None) -> dict:
+    decls = run_checker(root, ref) or []
+    floor = [d for d in decls if d.get("code") in FLOOR_CODES]
+    notes = [d for d in decls if d.get("code") in NOTE_CODES]
+    relay = [d for d in decls if d.get("code") and d["code"] not in FLOOR_CODES + NOTE_CODES]
+    new_paths: list[str] = []
+    if ref:
+        have = top_level(root, base_ref(root))
+        new_paths = [shown for name, shown in top_level(root, ref).items() if name not in have]
+    return {
+        "ref": ref,
+        "checker": decls != [],
+        "floor": floor,
+        "bump_because": own_python_steps(root) if floor else [],
+        "notes": notes,
+        "relay": relay,
+        "new_paths": sorted(new_paths),
+        "exclude_with": exclude_settings(root) if (floor or new_paths) else [],
+    }
+
+
+def preflight_lines(r: dict) -> list[str]:
+    out = [f"preflight: {r['ref'] or 'no delivery ref'}"]
+    if not r["checker"]:
+        out.append("  no toolchain-check.py on the ref or in bin/ — the floor was not checked")
+    if r["floor"]:
+        out.append("python floor — exclude first, bump last:")
+        out += [
+            f"  below  {d['path']}  {d['what']} {d['value']} (minimum {d['minimum']})"
+            for d in r["floor"]
+        ]
+        out.append(
+            f"  keep this Python: exclude {', '.join(DELIVERED_PATHS)} from every tool that walks"
+            " the tree, as its own commit"
+        )
+        if r["bump_because"]:
+            out.append("  raise the versions too, then `uv lock`, as its own commit, because:")
+            out += [f"    {s}" for s in r["bump_because"]]
+        else:
+            out.append(
+                "  no CI or Makefile step runs a delivered script with its own python:"
+                " the versions stay"
+            )
+    for d in r["notes"]:
+        out.append(f"note: {d['path']}: {d['code']}: {d['fix']}")
+    for d in r["relay"]:
+        out.append(
+            f"relay: {d['path']}: {d['code']}: {d['stack']} {d['what']} {d['value']} — fix: {d['fix']}"
+        )
+    if r["new_paths"]:
+        out.append(f"new top-level paths in the delivery: {', '.join(r['new_paths'])}")
+        out.append("  class-M content: keep the project's own linters off them")
+    out += [f"  {s}" for s in r["exclude_with"]]
+    if not (r["floor"] or r["new_paths"] or r["notes"] or r["relay"]):
+        out.append("  nothing to do before the pick")
+    return out
+
+
+def cmd_preflight(a: argparse.Namespace) -> int:
+    root = require_project()
+    ref = a.ref
+    if not ref:
+        named = read_handoff(root).get("branch")
+        ref = next(
+            (
+                c
+                for c in filter(None, [named, "claude-meta-update"])
+                if git.probe(root, "rev-parse", "--verify", "--quiet", c)
+            ),
+            None,
+        )
+    report = preflight_report(root, ref)
+    if a.json:
+        emit(report, as_json=True)
+    else:
+        print("\n".join(preflight_lines(report)))
+    return FOUND if (report["floor"] or report["new_paths"]) else OK
+
+
 # --- citrim -------------------------------------------------------------------------
+
+
+# delivery-hardening D6: a pre-commit hook belongs to a stack by its id, or by what its
+# `entry:` runs. A note, never a stop, and never removed headless: Claude Code protects
+# `.pre-commit-config.yaml`, so removing one is the operator's edit.
+HOOK_STACKS = {
+    "rust": (
+        re.compile(r"^(cargo-[\w-]+|clippy|rustfmt)$"),
+        re.compile(r"\bcargo\s+(fmt|clippy|check|test|build)\b"),
+    ),
+    "go": (
+        re.compile(r"^(golangci-lint[\w-]*|go-[\w-]+|gofmt|goimports)$"),
+        re.compile(r"\b(golangci-lint|gofmt|go\s+(vet|build|test|mod|fmt))\b"),
+    ),
+    "python": (
+        re.compile(r"^(ruff[\w-]*|mypy|black|isort|flake8|pyupgrade|pylint)$"),
+        re.compile(r"\b(ruff|mypy|pytest)\b"),
+    ),
+    "xcode": (re.compile(r"^(swiftlint|swiftformat)$"), re.compile(r"\b(swiftlint|xcodebuild)\b")),
+    "java": (re.compile(r"^(spotless|checkstyle)[\w-]*$"), re.compile(r"\bmvnw?\b")),
+}
+HOOK_ID_RE = re.compile(r"^\s*-\s*id:\s*['\"]?([\w.-]+)")
+HOOK_ENTRY_RE = re.compile(r"^\s*entry:\s*(.+?)\s*$")
+
+
+def foreign_hooks(text: str, have: set[str]) -> list[dict]:
+    """The hooks that belong only to stacks this project does not have."""
+    hooks: list[dict] = []
+    for n, line in enumerate(text.splitlines(), 1):
+        if line.lstrip().startswith("#"):
+            continue
+        if m := HOOK_ID_RE.match(line):
+            hooks.append({"hook": m[1], "line": n, "entry": ""})
+        elif hooks and (e := HOOK_ENTRY_RE.match(line)):
+            hooks[-1]["entry"] = e[1]
+    out = []
+    for h in hooks:
+        owners = {
+            s
+            for s, (ids, entries) in HOOK_STACKS.items()
+            if ids.match(h["hook"]) or (h["entry"] and entries.search(h["entry"]))
+        }
+        if owners and not owners & have:
+            out.append({"hook": h["hook"], "line": h["line"], "stacks": sorted(owners)})
+    return out
 
 
 def cmd_citrim(a: argparse.Namespace) -> int:
     root = require_project()
-    ci = root / ".github" / "workflows" / "ci.yml"
-    if not ci.is_file():
-        emit(
-            {"file": None, "foreign_jobs": []}, as_json=a.json, plain="no .github/workflows/ci.yml"
-        )
-        return OK
-
     have = set(stacks(root))
-    foreign = foreign_ci_jobs(ci.read_text(encoding="utf-8"), have)
-    if foreign is None:
-        emit(
-            {"file": str(ci), "foreign_jobs": []},
-            as_json=a.json,
-            plain="no `jobs:` block in ci.yml",
-        )
-        return OK
-
-    payload = {"stacks_present": sorted(have), "foreign_jobs": foreign, "file": str(ci)}
+    ci = root / ".github" / "workflows" / "ci.yml"
+    pc = root / PRE_COMMIT_CONFIG
+    hooks = foreign_hooks(pc.read_text(encoding="utf-8"), have) if pc.is_file() else []
+    foreign = foreign_ci_jobs(ci.read_text(encoding="utf-8"), have) if ci.is_file() else None
+    payload = {
+        "stacks_present": sorted(have),
+        "foreign_jobs": foreign or [],
+        "foreign_hooks": hooks,
+        "file": str(ci) if ci.is_file() else None,
+    }
     if a.json:
         emit(payload, as_json=True)
+        return FOUND if foreign else OK
+    print(f"stacks present: {', '.join(sorted(have)) or 'none'}")
+    if not ci.is_file():
+        print("  no .github/workflows/ci.yml")
+    elif foreign is None:
+        print("  no `jobs:` block in ci.yml")
     else:
-        print(f"stacks present: {', '.join(sorted(have)) or 'none'}")
         for f in foreign:
             print(
                 f"  ci.yml:{f['line']} job '{f['job']}' is {'/'.join(f['stacks'])}-only — trim it"
             )
         if not foreign:
             print("  every job matches a stack this project has — nothing to trim")
+    for h in hooks:
+        print(
+            f"  {PRE_COMMIT_CONFIG}:{h['line']} hook '{h['hook']}' is "
+            f"{'/'.join(h['stacks'])}-only — remove it (an operator edit: Claude Code"
+            " protects the file; a note, not a stop)"
+        )
     return FOUND if foreign else OK
+
+
+# --- dependabot ---------------------------------------------------------------------
+
+# The ecosystem each stack's manifest needs in .github/dependabot.yml (spec
+# scaffolding-boundary). The stack's entry is appended once, at bootstrap, and a delivery
+# merges only the stack-agnostic template, so a project that never had it, or lost it, gets
+# no updates for that stack and nothing says so: art-gallery-finder and local-rag-client
+# went months without a Python update (app01, 2026-11-05).
+ECOSYSTEMS = {"python": "uv", "go": "gomod", "rust": "cargo", "java": "maven"}
+MANIFESTS = {"python": "pyproject.toml", "go": "go.mod", "rust": "Cargo.toml", "java": "pom.xml"}
+DEPENDABOT = ".github/dependabot.yml"
+PRE_COMMIT_CONFIG = ".pre-commit-config.yaml"
+# Spec private-repo-free-org: an ssh:// git source is resolvable only through a git registry.
+SSH_PREFIXES = ("ssh://", "git@", "git+ssh://")
+ENTRY_RE = re.compile(
+    r"""^(?P<indent>\s*)-\s*package-ecosystem:\s*["']?(?P<eco>[A-Za-z0-9_-]+)["']?"""
+)
+KEY_RE = re.compile(r"^(?P<indent>\s*)(?P<key>[A-Za-z_-]+):\s*(?P<val>.*?)\s*$")
+ITEM_RE = re.compile(r"^(?P<indent>\s*)-\s*(?P<val>.*?)\s*$")
+TOP_KEY_RE = re.compile(r"^(?P<key>[A-Za-z_-]+):")
+EXTRAS_RE = re.compile(r"^\s*(?P<pkg>[A-Za-z0-9][A-Za-z0-9._-]*)\s*\[(?P<extras>[^\]]*)\]")
+
+
+def entry_dir(value: str) -> str:
+    d = value.strip().strip("\"'").rstrip("/")
+    return "/" + d.lstrip("/") if d else "/"
+
+
+def inline_list(value: str) -> list[str]:
+    """`["a*", 'b']` → [a*, b]; a scalar is a one-item list."""
+    inner = value.strip().removeprefix("[").removesuffix("]")
+    return [v.strip().strip("\"'") for v in inner.split(",") if v.strip()]
+
+
+def dependabot_entries(text: str) -> tuple[list[dict], bool]:
+    """Each `updates:` entry (ecosystem, directory, whether it names a registry, its
+    cooldown excludes), and whether the file has a live top-level `registries:` block.
+
+    A comment is not config: the shipped example of a uv entry is commented, and counting
+    it hid the gap. Within an entry, a key's path is the keys above it by indentation, so
+    `cooldown:` → `exclude:` → `- "x*"` and `exclude: ["x*"]` read the same.
+    """
+    entries: list[dict] = []
+    top_registries = False
+    current: dict | None = None
+    path: list[tuple[int, str]] = []
+    for n, raw in enumerate(text.splitlines(), 1):
+        line = re.sub(r"\s+#.*$", "", raw)
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        if top := TOP_KEY_RE.match(line):
+            current = None
+            top_registries = top_registries or top["key"] == "registries"
+            continue
+        if m := ENTRY_RE.match(line):
+            current = {
+                "ecosystem": m["eco"],
+                "directory": "/",
+                "registries": False,
+                "cooldown_exclude": [],
+                "line": n,
+            }
+            entries.append(current)
+            path = []
+            continue
+        if current is None:
+            continue
+        if k := KEY_RE.match(line):
+            indent = len(k["indent"])
+            while path and path[-1][0] >= indent:
+                path.pop()
+            path.append((indent, k["key"]))
+            keys = [key for _, key in path]
+            if keys == ["directory"]:
+                current["directory"] = entry_dir(k["val"])
+            elif keys == ["registries"]:
+                current["registries"] = True
+            elif keys == ["cooldown", "exclude"] and k["val"]:
+                current["cooldown_exclude"] += inline_list(k["val"])
+        elif (item := ITEM_RE.match(line)) and [key for _, key in path] == ["cooldown", "exclude"]:
+            current["cooldown_exclude"].append(item["val"].strip("\"'"))
+    return entries, top_registries
+
+
+def wanted_entries(root: Path) -> list[dict]:
+    """The entries this project's own files call for: one per stack manifest (the root's,
+    else each top-level folder's, as the scaffolders write them), and `pre-commit`."""
+    out: list[dict] = []
+    for stack in stacks(root):
+        if stack not in ECOSYSTEMS:
+            continue
+        manifest = MANIFESTS[stack]
+        if (root / manifest).is_file():
+            dirs = ["/"]
+        else:
+            dirs = sorted(f"/{p.parent.name}" for p in root.glob(f"*/{manifest}"))
+        out += [{"stack": stack, "ecosystem": ECOSYSTEMS[stack], "directory": d} for d in dirs]
+    if (root / PRE_COMMIT_CONFIG).is_file():
+        out.append({"stack": "pre-commit", "ecosystem": "pre-commit", "directory": "/"})
+    return out
+
+
+def normalise(name: str) -> str:
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def requirement_strings(text: str) -> list[str]:
+    """Every PEP 508 string in `[project]` dependencies, optional groups and
+    `[dependency-groups]`; a file that does not parse has none."""
+    try:
+        data = tomllib.loads(text)
+    except tomllib.TOMLDecodeError:
+        return []
+    project = data.get("project") or {}
+    out = list(project.get("dependencies") or [])
+    for group in (project.get("optional-dependencies") or {}).values():
+        out += list(group or [])
+    for group in (data.get("dependency-groups") or {}).values():
+        out += list(group or [])
+    return [r for r in out if isinstance(r, str)]
+
+
+def git_pins(root: Path) -> list[dict]:
+    """Each package pyproject.toml pins to a git source: its name, the name Dependabot
+    gives it (with the extras it is required with, `pkg[corpus,wiki]`), and whether the
+    source is ssh://."""
+    py = root / "pyproject.toml"
+    if not py.is_file():
+        return []
+    text = py.read_text(encoding="utf-8")
+    extras: dict[str, str] = {}
+    for req in requirement_strings(text):
+        if m := EXTRAS_RE.match(req):
+            extras[normalise(m["pkg"])] = m["extras"].replace(" ", "")
+    out: dict[str, dict] = {}
+    for p in pins.parse_pins(text):
+        ex = extras.get(normalise(p.package))
+        entry = out.setdefault(
+            p.package,
+            {"package": p.package, "name": f"{p.package}[{ex}]" if ex else p.package, "ssh": False},
+        )
+        entry["ssh"] = entry["ssh"] or p.url.startswith(SSH_PREFIXES)
+    return sorted(out.values(), key=lambda e: e["package"])
+
+
+def excluded(name: str, patterns: list[str]) -> bool:
+    return any(fnmatch(name.lower(), pat.lower()) for pat in patterns)
+
+
+def dependabot_findings(root: Path) -> list[dict]:
+    wanted = wanted_entries(root)
+    path = root / DEPENDABOT
+    if not path.is_file():
+        return [{"kind": "no-file"}] if wanted else []
+    entries, top_registries = dependabot_entries(path.read_text(encoding="utf-8"))
+    have = {(e["ecosystem"], e["directory"]) for e in entries}
+    findings = [
+        {"kind": "missing", **w} for w in wanted if (w["ecosystem"], w["directory"]) not in have
+    ]
+    uv = next((e for e in entries if e["ecosystem"] == "uv" and e["directory"] == "/"), None)
+    if not uv:
+        return findings
+    gits = git_pins(root)
+    ssh = [g["package"] for g in gits if g["ssh"]]
+    if ssh and not (uv["registries"] and top_registries):
+        findings.append(
+            {
+                "kind": "no-registry",
+                "packages": ssh,
+                "entry_names_registry": uv["registries"],
+                "top_level_block": top_registries,
+                "line": uv["line"],
+            }
+        )
+    held = [g for g in gits if not excluded(g["name"], uv["cooldown_exclude"])]
+    if held:
+        findings.append(
+            {
+                "kind": "no-cooldown-exclude",
+                "packages": [g["package"] for g in held],
+                "dependabot_names": [g["name"] for g in held],
+                "line": uv["line"],
+            }
+        )
+    return findings
+
+
+def finding_line(f: dict) -> str:
+    if f["kind"] == "no-file":
+        return (
+            f"no {DEPENDABOT} — Dependabot opens nothing for this project; restore the shipped one"
+        )
+    if f["kind"] == "missing":
+        return (
+            f"{DEPENDABOT}: no `{f['ecosystem']}` entry for {f['directory']} ({f['stack']}) — "
+            f'add one: package-ecosystem "{f["ecosystem"]}", directory "{f["directory"]}", '
+            "schedule weekly, open-pull-requests-limit 5"
+        )
+    if f["kind"] == "no-cooldown-exclude":
+        wanted = ", ".join(f'"{p}*"' for p in f["packages"])
+        return (
+            f"{DEPENDABOT}:{f['line']} git pins outside the uv entry's cooldown exclude "
+            f"({', '.join(f['dependabot_names'])}) — for days after each release Dependabot "
+            f"proposes the previous tag; add cooldown: default-days 3, exclude [{wanted}] "
+            "(the wildcard: Dependabot names a git dependency with its extras)"
+        )
+    lacking = []
+    if not f["top_level_block"]:
+        lacking.append("uncomment the top-level `registries:` block")
+    if not f["entry_names_registry"]:
+        lacking.append("add `registries: [github-private]` to the uv entry")
+    return (
+        f"{DEPENDABOT}:{f['line']} ssh:// pins ({', '.join(f['packages'])}) need a git registry, "
+        f"or every uv run fails — {' and '.join(lacking)}; the pins stay ssh://, and "
+        "GH_PRIVATE_DEPS_TOKEN must be in the Dependabot store"
+    )
+
+
+def cmd_dependabot(a: argparse.Namespace) -> int:
+    root = require_project()
+    findings = dependabot_findings(root)
+    if a.json:
+        emit({"stacks_present": stacks(root), "findings": findings}, as_json=True)
+    else:
+        print(f"stacks present: {', '.join(stacks(root)) or 'none'}")
+        for f in findings:
+            print(f"  {finding_line(f)}")
+        if not findings:
+            print("  every stack and the hooks have their Dependabot entry — nothing to add")
+    return FOUND if findings else OK
 
 
 # --- stale --------------------------------------------------------------------------
@@ -440,7 +884,15 @@ SUBCOMMANDS = {
     "context": (cmd_context, "refuse on the meta-repo; report root and stack"),
     "handoff": (cmd_handoff, "the meta side's briefing and the branch it names"),
     "locate": (cmd_locate, "the update ref, its shape, and the bootstrap collision"),
+    "preflight": (
+        cmd_preflight,
+        "before the pick: the Python floor, and the delivery's new top-level paths",
+    ),
     "citrim": (cmd_citrim, "ci.yml jobs belonging to a stack this project does not have"),
+    "dependabot": (
+        cmd_dependabot,
+        "dependabot.yml entries this project's stacks need, and a registry for ssh:// pins",
+    ),
     "stale": (cmd_stale, "the flat /alemax:* surface the delivered plugin supersedes"),
     "result": (
         cmd_result,
@@ -465,6 +917,8 @@ def register(ap: argparse.ArgumentParser) -> None:
                 metavar="COMMAND",
                 help="a command the operator must run, printed as operator-step: (repeatable)",
             )
+        if name == "preflight":
+            sp.add_argument("--ref", help="the delivery ref (default: the one the handoff names)")
         if name == "locate":
             sp.add_argument(
                 "--meta-src",
