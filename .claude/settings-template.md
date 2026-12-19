@@ -1,7 +1,7 @@
 # settings-template.json — the floor for this clone's settings.local.json
 
 **What it is.** The tracked floor of Claude Code settings every session of this repo needs:
-the allow rules the fleet's sessions actually used, `outputStyle`, and the `hooks` block.
+the allow rules the fleet's sessions actually used, and the `hooks` block.
 Claude Code never reads this file — it reads the gitignored `.claude/settings.local.json`
 (yours) and, if one existed, a tracked `.claude/settings.json`, which this repo never carries:
 every session would change it and git would carry every grant (claude-meta spec `settings-template`).
@@ -12,14 +12,16 @@ removed — local-only entries are listed as candidates to promote. Promote one 
 this file in a claude-meta PR, never by tracking `settings.json`. `.claude/` is a protected
 path: the harness prompts for the write or routes it to the auto-mode classifier whatever the
 allow rules say; a refused `apply` becomes `apply --stage`, which writes
-`.local/settings.local.proposed.json` and prints the one `cp` line for the operator.
+`.local/settings.local.proposed.json` and prints the one `cp` line for the operator. Either
+way, the file about to be replaced is first kept under `.local/settings-backups/`, since no
+git holds it.
 
 **Why these entries.** `git`, `gh`, `openspec`, `uv run` (the thin-skill wrapper), `uv
 lock`/`uv sync` (the re-lock after an update), `pre-commit run`, and the read-only text tools
 are what every studied project session needed; `Edit(.local/**)` and `Read(//tmp/**)` are the
 scratch surfaces; `SendMessage`/`ListAgents`/`Agent`/`ToolSearch` are the session tools.
-`outputStyle: Concise` is the only documented control that shortens replies (study S17); your
-local value wins. No `deny` rows: those live in `~/.claude/settings.json`, and a user-level
+No output style: it is yours, set in `~/.claude/settings.json`, and a project value would
+override it. No `deny` rows: those live in `~/.claude/settings.json`, and a user-level
 deny outranks any project allow. No `Write(path)` rules: Claude Code accepts a `Write`, `NotebookEdit`,
 `MultiEdit` or `Glob` path rule but never consults it — only `Edit(path)` and `Read(path)` are checked.
 

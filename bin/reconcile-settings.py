@@ -33,7 +33,9 @@ Output is deterministic (2-space indent, key order stable, trailing newline).
 to the auto-mode classifier, whatever allow rules say. When `apply` is refused —
 by the harness before it runs, or by the OS while it runs — `apply --stage`
 writes the proposal under `.local/` and prints the one `cp` line the operator
-runs. Exit 3 = staged, operator step pending.
+runs. Exit 3 = staged, operator step pending. Before either, the file it is about to
+replace is kept under `.local/settings-backups/settings.local.<UTC stamp>.json`: the local
+file is in no git, so a backup is the only way back.
 
 Defaults: the template is `<toplevel>/.claude/settings-template.json`; the local
 file is `<main checkout>/.claude/settings.local.json`, because Claude Code reads
@@ -42,6 +44,19 @@ a tracked `.claude/settings.json` to fold its rules into the local file before
 `git rm`-ing it. A `Write(path)`, `NotebookEdit(path)`, `MultiEdit(path)` or
 `Glob(path)` rule is accepted by Claude Code but never consulted (only `Edit` and
 `Read` path rules are); the script warns when it meets one.
+
+Two parts of the local file come from this machine, not the floor (spec
+`session-confinement`, change harden-host-sessions D2/D3):
+  - each `.local/scope-allow.txt` line becomes a `permissions.additionalDirectories`
+    entry, parsed as scope-guard parses it (`~` expanded, a relative path taken from the
+    clone, a trailing `/*` or `/**` dropped). A missing one is added; a local entry is
+    never removed;
+  - a clone on a volume denies every other volume that has an `.aiml-drive.yaml`:
+    `Read(//Volumes/<V>/**)` and `Edit(//Volumes/<V>/**)`, except a volume a scope-allow
+    line reaches, since a deny would override that widening. A rule of that exact shape is
+    removed only when a scope-allow line now reaches its volume; a rule for a volume that
+    is unmounted, or has no `.aiml-drive.yaml`, is kept and reported, because it may be the
+    operator's own. `check` counts an addition or a removal as missing.
 """
 
 from __future__ import annotations
@@ -54,17 +69,27 @@ import os
 import re
 import subprocess
 import sys
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 TEMPLATE_REL = Path(".claude") / "settings-template.json"
 LOCAL_REL = Path(".claude") / "settings.local.json"
 STAGE_REL = Path(".local") / "settings.local.proposed.json"
+# The local file is no git's, so every apply keeps the copy it replaces (k8s01 copied the
+# staged file into 23 projects on 2026-11-06 and backed up only 4).
+BACKUP_DIR_REL = Path(".local") / "settings-backups"
 CP_LINE = "! cp .local/settings.local.proposed.json .claude/settings.local.json"
 
 LIST_KEYS = ("allow", "deny", "ask")
 HOOK_FILE_RE = re.compile(r"\.claude/hooks/([A-Za-z0-9_.-]+)")
 INERT_RULE_PREFIXES = ("Write(", "NotebookEdit(", "MultiEdit(", "Glob(")
+SCOPE_ALLOW_REL = Path(".local") / "scope-allow.txt"
+VOLUMES = Path("/Volumes")
+DRIVE_MARKER = ".aiml-drive.yaml"
+# The exact shape of a generated cross-volume deny: how apply recognises its own rules.
+VOLUME_RULE_RE = re.compile(r"^(Read|Edit)\(//Volumes/([^/()*]+)/\*\*\)$")
 
 EXIT_OK = 0
 EXIT_MISSING = 1
@@ -155,7 +180,14 @@ def show(value: Any) -> str:
     return value if isinstance(value, str) else canon(value)
 
 
-def merge_list(where: str, t_list: Any, l_parent: dict[str, Any], key: str, rep: Report) -> None:
+def merge_list(
+    where: str,
+    t_list: Any,
+    l_parent: dict[str, Any],
+    key: str,
+    rep: Report,
+    ignore: frozenset[str] = frozenset(),
+) -> None:
     t_items = list(t_list or [])
     l_items = list(l_parent.get(key) or [])
     seen = {canon(e) for e in l_items}
@@ -167,7 +199,7 @@ def merge_list(where: str, t_list: Any, l_parent: dict[str, Any], key: str, rep:
         l_parent[key].extend(copy.deepcopy(missing))
         rep.added.extend(f"+ {where}: {show(e)}" for e in missing)
     t_seen = {canon(e) for e in t_items}
-    extra = [e for e in l_items if canon(e) not in t_seen]
+    extra = [e for e in l_items if canon(e) not in t_seen and canon(e) not in ignore]
     if extra:
         rep.local_only.append(
             f"= {where} local-only (candidates to promote): " + ", ".join(show(e) for e in extra)
@@ -184,7 +216,13 @@ def merge_permissions(t_perms: Any, merged: dict[str, Any], rep: Report) -> None
         l_perms = {}
     for key, t_val in t_perms.items():
         if key in LIST_KEYS:
-            merge_list(f"permissions.{key}", t_val, l_perms, key, rep)
+            # a generated cross-volume deny is this machine's, not a candidate for the floor
+            ignore = frozenset(
+                canon(e)
+                for e in (l_perms.get(key) or [])
+                if key == "deny" and isinstance(e, str) and VOLUME_RULE_RE.match(e)
+            )
+            merge_list(f"permissions.{key}", t_val, l_perms, key, rep, ignore)
         elif key not in l_perms:
             l_perms[key] = copy.deepcopy(t_val)
             rep.added.append(f"+ permissions.{key}: {show(t_val)}")
@@ -283,7 +321,109 @@ def warn_inert_rules(label: str, data: dict[str, Any], rep: Report) -> None:
                 )
 
 
-def reconcile(template: dict[str, Any], local: dict[str, Any]) -> tuple[dict[str, Any], Report]:
+@dataclass
+class Confinement:
+    """What this machine adds to the local file: scope-allow paths, volumes to deny."""
+
+    additional: list[str] = field(default_factory=list)
+    deny_volumes: list[str] = field(default_factory=list)
+    reached: list[str] = field(default_factory=list)  # a scope-allow line reaches it
+    present: list[str] = field(default_factory=list)  # carries an .aiml-drive.yaml now
+
+
+def scope_allow_paths(root: Path, home: str) -> list[str]:
+    """scope-allow.txt lines, parsed as scope-guard parses them."""
+    try:
+        lines = (root / SCOPE_ALLOW_REL).read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return []
+    out: list[str] = []
+    for line in (ln.strip() for ln in lines):
+        if not line or line.startswith("#"):
+            continue
+        line = re.sub(r"/\*{1,2}$", "", line)
+        if line == "~" or line.startswith("~/"):
+            line = home + line[1:]
+        if not os.path.isabs(line):
+            line = os.path.join(root, line)
+        path = os.path.normpath(line)
+        if path not in out:
+            out.append(path)
+    return out
+
+
+def volume_of(path: str, volumes: Path) -> str | None:
+    try:
+        rel_parts = Path(path).relative_to(volumes).parts
+    except ValueError:
+        return None
+    return rel_parts[0] if rel_parts else None
+
+
+def confinement(root: Path, volumes: Path = VOLUMES, home: str | None = None) -> Confinement:
+    additional = scope_allow_paths(root, home or os.path.expanduser("~"))
+    own = volume_of(str(root), volumes)
+    if own is None:  # a clone not on a volume gets no cross-volume denies
+        return Confinement(additional, [])
+    reached = {v for p in additional if (v := volume_of(p, volumes))}
+    try:
+        present = sorted(d.name for d in volumes.iterdir() if (d / DRIVE_MARKER).is_file())
+    except OSError:
+        present = []
+    others = [v for v in present if v != own]
+    return Confinement(
+        additional,
+        [v for v in others if v not in reached],
+        sorted(v for v in reached if v != own),
+        present,
+    )
+
+
+def merge_confinement(c: Confinement, merged: dict[str, Any], rep: Report) -> None:
+    perms = merged.get("permissions")
+    if not isinstance(perms, dict):
+        perms = {}
+    dirs = list(perms.get("additionalDirectories") or [])
+    for path in c.additional:
+        if path not in dirs:
+            dirs.append(path)
+            rep.added.append(f"+ permissions.additionalDirectories: {path} (scope-allow.txt)")
+    if dirs:
+        perms["additionalDirectories"] = dirs
+    deny = list(perms.get("deny") or [])
+    # Remove a volume deny only when a scope-allow line now reaches that volume, since the
+    # deny would override the operator's widening. Any other rule of that shape may be the
+    # operator's own (a backup or media disk with no .aiml-drive.yaml), or this script's for
+    # a drive that is only unplugged; nothing tells them apart, so it stays (app01's review
+    # of #400, operator's decision, 2026-11-06).
+    for rule in [r for r in deny if isinstance(r, str) and VOLUME_RULE_RE.match(r)]:
+        vol = VOLUME_RULE_RE.match(rule)[2]
+        if vol in c.reached:
+            deny.remove(rule)
+            rep.replaced.append(
+                f"~ permissions.deny: removed {rule} (scope-allow.txt reaches {vol})"
+            )
+        elif vol not in c.present:
+            rep.kept.append(
+                f"= permissions.deny: kept {rule} ({vol} is not mounted, or has no .aiml-drive.yaml)"
+            )
+    for vol in c.deny_volumes:
+        for kind in ("Read", "Edit"):
+            rule = f"{kind}(//Volumes/{vol}/**)"
+            if rule not in deny:
+                deny.append(rule)
+                rep.added.append(f"+ permissions.deny: {rule} (another volume)")
+    if deny or "deny" in perms:  # an emptied list is written back, not left as it was
+        perms["deny"] = deny
+    for vol in c.reached:
+        rep.kept.append(f"= permissions.deny: no rule for {vol}, which scope-allow.txt reaches")
+    if perms:
+        merged["permissions"] = perms
+
+
+def reconcile(
+    template: dict[str, Any], local: dict[str, Any], conf: Confinement | None = None
+) -> tuple[dict[str, Any], Report]:
     rep = Report()
     merged = copy.deepcopy(local)
     for key, t_val in template.items():
@@ -303,6 +443,8 @@ def reconcile(template: dict[str, Any], local: dict[str, Any]) -> tuple[dict[str
                     f"= hooks.{event} local-only (candidates to promote): "
                     f"{len(entries)} entr{'y' if len(entries) == 1 else 'ies'}"
                 )
+    if conf is not None:
+        merge_confinement(conf, merged, rep)
     warn_inert_rules("template", template, rep)
     warn_inert_rules("local", local, rep)
     return merged, rep
@@ -329,6 +471,29 @@ def print_report(rep: Report) -> None:
         print(f"  {line}")
     for line in rep.warnings:
         print(f"  {line}")
+
+
+def backup(local_path: Path, stage_root: Path) -> Path | None:
+    """Copy the current local file under .local/settings-backups/, before anything replaces
+    it; None when there is no local file yet."""
+    if not local_path.is_file():
+        return None
+    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+    folder = stage_root / BACKUP_DIR_REL
+    folder.mkdir(parents=True, exist_ok=True)
+    body = local_path.read_bytes()
+    # Exclusive create, so two writes in one second keep both "before" files.
+    for n in range(1, 1000):
+        dest = folder / (
+            f"settings.local.{stamp}.json" if n == 1 else f"settings.local.{stamp}-{n}.json"
+        )
+        try:
+            with dest.open("xb") as fh:
+                fh.write(body)
+        except FileExistsError:
+            continue
+        return dest
+    raise OSError(17, "no free backup name")
 
 
 def write_text(path: Path, text: str) -> None:
@@ -376,7 +541,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"reconcile-settings: error: {exc}", file=sys.stderr)
         return EXIT_FILE
 
-    merged, rep = reconcile(template, local)
+    conf = confinement(stage_root, Path(os.environ.get("RECONCILE_VOLUMES", VOLUMES)))
+    merged, rep = reconcile(template, local, conf)
     before = dump(local) if local_path.exists() else ""
     after = dump(merged)
 
@@ -413,6 +579,16 @@ def main(argv: list[str] | None = None) -> int:
     if before == after:
         print("reconcile-settings: nothing to do")
         return EXIT_OK
+    try:
+        kept = backup(local_path, stage_root)
+    except OSError as exc:
+        print(
+            f"reconcile-settings: error: no backup of the local file ({exc.strerror}); nothing written",
+            file=sys.stderr,
+        )
+        return EXIT_FILE
+    if kept:
+        print(f"reconcile-settings: kept the current file as {rel(kept, stage_root)}")
     if not args.stage:
         try:
             write_text(local_path, after)

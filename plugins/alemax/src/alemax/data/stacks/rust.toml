@@ -1,0 +1,10 @@
+# Stack profile: rust (change agent-repin-consumers, design D2).
+name = "rust"
+build_files = ["Cargo.toml"]
+version_source = "Cargo.toml:package.version"
+tag_form = "v{version}"
+pin_forms = ["cargo-git"]
+update = "set the {package} git dependency tag to {tag}, then cargo update -p {package}"
+checks = ["cargo test", "cargo clippy -- -D warnings"]
+floor = ["Cargo.toml:package.rust-version", "rust-toolchain.toml:toolchain.channel"]
+publish = ""

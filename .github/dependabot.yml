@@ -1,8 +1,12 @@
 # Stack-agnostic base. This file ships to every project and carries only the
-# `github-actions` ecosystem, which every stack has. Each stack scaffolder
+# ecosystems every project has: `github-actions`, and `pre-commit`, which keeps the hook
+# revs in .pre-commit-config.yaml current (Dependabot reads that file since 2026-03; the
+# stack's own ecosystem never touches it, so without this entry a project's hooks fall
+# behind the ruff and mypy its lockfile moves to). Each stack scaffolder
 # (meta/bootstrap/stacks/*.sh) APPENDS the ecosystem matching --stack after the # shipped-path-provenance
 # templates are rsynced: python -> uv, go -> gomod, rust -> cargo (/rust), java -> maven (/java),
-# bash -> nothing further.
+# bash -> nothing further. A delivery never adds that entry: `alemax update dependabot`
+# (run by /alemax:complete-update) names a stack whose entry is missing.
 #
 # Never add `pip` or `npm` here: a project without the corresponding manifest
 # red-fails on every Dependabot run, and standing red trains operators to
@@ -10,7 +14,27 @@
 #
 # Propagation class M (see scaffolding/propagation-policy.yaml): the block
 # below is merge-propagated, and the stack block a project appended locally
-# survives the 3-way merge as a local addition.
+# survives the 3-way merge as a local addition. Keep the last line of this file
+# unchanged: an edit there touches the appended block and conflicts in every project.
+#
+# Private sibling dependencies (spec `private-repo-free-org`). Dependabot's credential
+# proxy authenticates git over https with a token only, so a `uv` entry that must clone
+# an ssh:// sibling fails every run (git_dependencies_not_reachable). An `ignore:` of the
+# sibling does not fix that: the resolve still clones it. Uncomment the block below, and
+# add `registries: [github-private]` and a `cooldown` exclude to the stack's entry
+# (example at the end of this file). The ssh:// pins stay as they are — local clones
+# keep authenticating over ssh.
+# Needs GH_PRIVATE_DEPS_TOKEN (fine-grained, Contents: read on the siblings) in this
+# repo's DEPENDABOT store, not only Actions:
+# `bin/sync-secrets.py push GH_PRIVATE_DEPS_TOKEN --app both --apply`.
+# Commented here because only a repo that pins a private sibling has that secret.
+#
+# registries:
+#   github-private:
+#     type: git
+#     url: https://github.com
+#     username: x-access-token
+#     password: ${{secrets.GH_PRIVATE_DEPS_TOKEN}}
 version: 2
 updates:
   - package-ecosystem: "github-actions"
@@ -19,22 +43,39 @@ updates:
       interval: "weekly"
     open-pull-requests-limit: 5
 
-# Private sibling dependencies (spec `private-repo-free-org`). Dependabot cannot
-# authenticate an ssh:// git source of a private repo — its credential proxy is
-# HTTPS + x-access-token only — so it never bumps the sibling, and a `uv`/`gomod`
-# entry that must clone it to resolve the graph can fail outright. Either register
-# the host under `registries:` (type git, username x-access-token, password from a
-# DEPENDABOT secret — never an Actions secret) and switch the pin to https, or tell
-# Dependabot to leave the sibling alone and bump it locally per release
-# (`uv lock --upgrade-package <sibling>` / `go get -u <module>`; the local checks
-# are the merge gate). The `ignore:` belongs on the stack's entry, which the stack
-# scaffolder appends below at bootstrap:
+  - package-ecosystem: "pre-commit"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+    groups:
+      hooks:
+        patterns: ["*"]
+
+# The stack's entry, once the block at the top is uncommented. `registries:` makes the
+# resolve work. The `cooldown` exclude stops a downgrade: Dependabot holds a new git tag
+# back for its cooldown and does not compare against the current pin, so for three days
+# after a release the release round already adopted, it proposes the previous tag
+# (opensource-tracker #51, run 42136881946). Dependabot names a git dependency with its
+# extras (`<sibling>[corpus,wiki]`), so the exclude needs the wildcard: without it nothing
+# matches (run 42144420697); with it, no tag is held back (run 42144703668). Add both to
+# the entry the stack scaffolder appended below at bootstrap:
 #
 #  - package-ecosystem: "uv"
 #    directory: "/"
 #    schedule:
 #      interval: "weekly"
 #    open-pull-requests-limit: 5
+#    registries: [github-private]
+#    cooldown:
+#      default-days: 3
+#      exclude:
+#        - "<sibling>*" # git deps are named with their extras; the wildcard is required
+#
+# Never add an `ignore:` of the sibling: pins move forward, and a bad tag is fixed by a
+# patch release of the library. An older version of this file suggested one; its last
+# two lines stay below only because an edit to this file's last line conflicts in every
+# project:
 #    ignore:
 #      - dependency-name: "<sibling>" # private ssh source; bumped by hand per release
 

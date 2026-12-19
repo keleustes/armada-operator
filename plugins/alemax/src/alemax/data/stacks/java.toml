@@ -1,0 +1,12 @@
+# Stack profile: java (change agent-repin-consumers, design D2). Java pins are declared
+# first: a pom names no repository, so discovery infers it (JitPack group, or artifactId).
+name = "java"
+build_files = ["pom.xml"]
+version_source = "pom.xml:project.version"
+tag_form = "v{version}"
+pin_forms = ["maven"]
+update = "set the {package} dependency <version> to {version}, then mvn -q -U dependency:resolve"
+checks = ["mvn -q verify"]
+floor = ["pom.xml:maven.compiler.release"]
+# Consumers pull artifacts, not tags: a release is invisible until it is published.
+publish = "mvn -q deploy"

@@ -128,6 +128,14 @@ def drive_base(drive: str, operator: str | None) -> Path | None:
     return None
 
 
+def is_canonical_clone(d: Path) -> bool:
+    """The canonical clone answers only to `upstream/claude-meta` (delivery-hardening D7):
+    `<drive>/claude-meta` names that drive's fork, so a drive holding both is not ambiguous."""
+    if d.name != "claude-meta":
+        return False
+    return CANONICAL_ORIGIN in (gitmod.probe(d, "remote", "get-url", "origin") or "")
+
+
 def candidates(drive: str, repo: str, operator: str | None) -> list[Path]:
     found: list[Path] = []
     if drive == "upstream":
@@ -149,7 +157,7 @@ def candidates(drive: str, repo: str, operator: str | None) -> list[Path]:
         if base is None:
             return []
         for org in subdirs(base / "claude-code"):
-            if (org / repo).is_dir():
+            if (org / repo).is_dir() and not is_canonical_clone(org / repo):
                 found.append(org / repo)
         for org in subdirs(base / "upstream" / "github.com"):
             if (org / repo).is_dir():

@@ -45,7 +45,9 @@ authority.
 
 1. **`self`, then `resolve`.** Ambiguous means two clones match: show both, ask for `@env`, stop.
    Never guess, and never address the sender's own clone.
-2. **Find the session.** `cache get` first; if its `session` is still in `ListAgents`, use it.
+2. **Find the session.** `cache get <address>` first — the address, never `--repo <path>`,
+   which names another clone's folder and scope-guard refuses. If its `session` is still in
+   `ListAgents`, use it.
    Otherwise list and **narrow before probing** — skip peers the cache marks `foreign`. A listed
    *name* containing the repo is the target **only when exactly one clone matched**; with two,
    probe. The probe is one `SendMessage` asking the peer to run `alemax msg self` and reply with

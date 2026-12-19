@@ -14,6 +14,9 @@ loop guard, "not running" replies and the roster. The relay SESSION is woken by
 `Monitor` only for a line it must forward — the one step a script cannot do, because
 the socket protocol is not published.
 
+Who is relayed to: only the accounts of this volume named in the post's leading mention
+line, and never when the post comes from this volume itself.
+
 Who may be relayed: the operator, matched by user id; and the fleet's own bot accounts —
 relays `claude-<vol>` and presence accounts `<vol>-<folder>` — recognised as bot accounts
 with those names. Only an administrator can create or rename a bot, so a person cannot
@@ -74,6 +77,32 @@ def mentions(text: str, known: set[str]) -> set[str]:
                 out.add(token[:cut])
                 break
     return out
+
+
+def addressees(text: str, known: set[str]) -> set[str]:
+    """The known usernames a post is addressed to: the `@mentions` that open it.
+
+    Only the run of `@words` at the start of the first non-blank line counts — what
+    `send` writes and what a person types to address someone. A name further on is
+    content, not an address: a roster or a report that lists accounts must not wake
+    them (design D8 of change agent-repin-consumers).
+    """
+    line = next((ln for ln in (text or "").splitlines() if ln.strip()), "")
+    head: list[str] = []
+    for word in line.split():
+        if not word.startswith("@"):
+            break
+        head.append(word)
+    return mentions(" ".join(head), known)
+
+
+def author_volume(username: str) -> str | None:
+    """The volume a fleet account belongs to: `claude-<vol>` or `<vol>-<folder>`."""
+    if username.startswith("claude-"):
+        return username.removeprefix("claude-")
+    if PRESENCE_USERNAME_RE.match(username):
+        return username.split("-", 1)[0]
+    return None
 
 
 def _load(path: Path, default: dict[str, Any]) -> dict[str, Any]:
@@ -243,7 +272,9 @@ def poll_once(
                 )
                 state["notified"].append(root)
             continue
-        targets = mentions(post["message"], local) - {author.get("username")}
+        if author_volume(author.get("username", "")) == cfg["volume"]:
+            continue  # a session on this volume reaches its neighbours by SendMessage
+        targets = addressees(post["message"], local) - {author.get("username")}
         for target in sorted(targets):
             key = f"{post['id']}:{target}"
             if key in forwarded:
